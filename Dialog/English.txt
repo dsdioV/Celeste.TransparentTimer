@@ -3,3 +3,4 @@
 TRANSPARENT_TIMER=              Transparent Timer
 TRANSPARENT_TIMER_ENABLED=      Enabled
 TRANSPARENT_TIMER_OPACITY=      Opacity
+TRANSPARENT_TIMER_OVERLAP_ONLY= Only When Overlapping Player
