@@ -11,6 +11,7 @@ public class TransparentTimerModule : EverestModule {
     public static TransparentTimerSettings Settings => (TransparentTimerSettings)Instance._Settings;
 
     private static bool _isRenderingTimer;
+    private static bool _playerOverlapsTimer;
     private ILHook _mtexDrawHook;
 
     public TransparentTimerModule() { Instance = this; }
@@ -43,6 +44,9 @@ public class TransparentTimerModule : EverestModule {
         }));
         menu.Add(new TextMenu.Slider(Dialog.Clean("TRANSPARENT_TIMER_OPACITY"), i => (i * 10) + "%", 0, 10, Settings.Opacity).Change(i => {
             Settings.Opacity = i; Instance.SaveSettings();
+        }));
+        menu.Add(new TextMenu.OnOff(Dialog.Clean("TRANSPARENT_TIMER_OVERLAP_ONLY"), Settings.OnlyWhenOverlapping).Change(v => {
+            Settings.OnlyWhenOverlapping = v; Instance.SaveSettings();
         }));
     }
 
@@ -89,21 +93,87 @@ public class TransparentTimerModule : EverestModule {
     // ── Opacity functions ──────────────────────────────────────────────
 
     private static Color ApplyOpacity(Color c) {
-        if (!Settings.Enabled) return c;
+        if (!ShouldApplyOpacity()) return c;
         return c * (Settings.Opacity / 10f);
     }
 
     private static Color GuardedOpacity(Color c) {
-        if (!Settings.Enabled || !_isRenderingTimer) return c;
+        if (!_isRenderingTimer || !ShouldApplyOpacity()) return c;
         return c * (Settings.Opacity / 10f);
+    }
+
+    private static bool ShouldApplyOpacity() {
+        return Settings.Enabled && (!Settings.OnlyWhenOverlapping || _playerOverlapsTimer);
     }
 
     // ── On hook ────────────────────────────────────────────────────────
 
     private static void OnRender(On.Celeste.SpeedrunTimerDisplay.orig_Render orig, SpeedrunTimerDisplay self) {
         if (!Settings.Enabled) { orig(self); return; }
+
+        _playerOverlapsTimer = !Settings.OnlyWhenOverlapping || PlayerOverlapsTimer(self);
         _isRenderingTimer = true;
-        orig(self);
-        _isRenderingTimer = false;
+        try {
+            orig(self);
+        } finally {
+            _isRenderingTimer = false;
+            _playerOverlapsTimer = false;
+        }
+    }
+
+    private static bool PlayerOverlapsTimer(SpeedrunTimerDisplay timer) {
+        if (timer.Scene is not Level level || timer.DrawLerp <= 0f)
+            return false;
+
+        Player player = level.Tracker.GetEntity<Player>();
+        if (player == null || player.Collider == null)
+            return false;
+
+        float widestTimeWidth;
+        float timerHeight;
+
+        if (global::Celeste.Settings.Instance.SpeedrunClock == SpeedrunType.Chapter) {
+            string chapterTime = TimeSpan.FromTicks(level.Session.Time).ShortGameplayFormat();
+            widestTimeWidth = SpeedrunTimerDisplay.GetTimeWidth(chapterTime);
+            timerHeight = SpeedrunTimerDisplay.GuiChapterHeight;
+        } else if (global::Celeste.Settings.Instance.SpeedrunClock == SpeedrunType.File) {
+            TimeSpan fileTime = TimeSpan.FromTicks(SaveData.Instance.Time);
+            int hours = (int)fileTime.TotalHours;
+            string fileTimeText = hours + fileTime.ToString("\\:mm\\:ss\\.fff");
+
+            TimeSpan chapterTime = TimeSpan.FromTicks(level.Session.Time);
+            string chapterTimeText = chapterTime.TotalHours >= 1.0
+                ? (int)chapterTime.TotalHours + ":" + chapterTime.ToString("mm\\:ss")
+                : chapterTime.ToString("mm\\:ss");
+
+            widestTimeWidth = Math.Max(
+                SpeedrunTimerDisplay.GetTimeWidth(fileTimeText),
+                SpeedrunTimerDisplay.GetTimeWidth(chapterTimeText, 0.6f)
+            );
+            timerHeight = SpeedrunTimerDisplay.GuiFileHeight;
+        } else {
+            return false;
+        }
+
+        float timerX = -300f * Ease.CubeIn(1f - timer.DrawLerp);
+        float timerWidth = 32f + widestTimeWidth;
+
+        Rectangle playerBounds = player.Collider.Bounds;
+        playerBounds.Inflate(4, 4);
+
+        Vector2 playerTopLeft = Vector2.Transform(new Vector2(playerBounds.Left, playerBounds.Top), level.Camera.Matrix);
+        Vector2 playerBottomRight = Vector2.Transform(new Vector2(playerBounds.Right, playerBounds.Bottom), level.Camera.Matrix);
+        float hudScaleX = 1920f / level.Camera.Viewport.Width;
+        float hudScaleY = 1080f / level.Camera.Viewport.Height;
+
+        float playerLeft = Math.Min(playerTopLeft.X, playerBottomRight.X) * hudScaleX;
+        float playerRight = Math.Max(playerTopLeft.X, playerBottomRight.X) * hudScaleX;
+        float playerTop = Math.Min(playerTopLeft.Y, playerBottomRight.Y) * hudScaleY;
+        float playerBottom = Math.Max(playerTopLeft.Y, playerBottomRight.Y) * hudScaleY;
+
+        return playerRight > timerX
+            && playerLeft < timerX + timerWidth
+            && playerBottom > timer.Y
+            && playerTop < timer.Y + timerHeight;
     }
 }

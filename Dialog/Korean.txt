@@ -1,0 +1,6 @@
+# ================================== Transparent Timer ==================================
+# Mod Options Menu
+TRANSPARENT_TIMER=              투명 타이머
+TRANSPARENT_TIMER_ENABLED=      활성화
+TRANSPARENT_TIMER_OPACITY=      불투명도
+TRANSPARENT_TIMER_OVERLAP_ONLY= 플레이어와 겹칠 때만

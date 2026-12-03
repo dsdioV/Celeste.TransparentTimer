@@ -11,4 +11,8 @@ public class TransparentTimerSettings : EverestModuleSettings {
     [SettingSubText("Timer opacity (0–100% in steps of 10%)")]
     [SettingRange(0, 10)]
     public int Opacity { get; set; } = 10;
+
+    [SettingName("Only When Overlapping Player")]
+    [SettingSubText("Apply opacity only while the timer overlaps the player")]
+    public bool OnlyWhenOverlapping { get; set; } = false;
 }
