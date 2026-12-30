@@ -1,7 +1,4 @@
-using Mono.Cecil;
-using Mono.Cecil.Cil;
-using MonoMod.Cil;
-using MonoMod.RuntimeDetour;
+using Microsoft.Xna.Framework.Graphics;
 
 namespace Celeste.Mod.TransparentTimer;
 
@@ -10,31 +7,28 @@ public class TransparentTimerModule : EverestModule {
     public override Type SettingsType => typeof(TransparentTimerSettings);
     public static TransparentTimerSettings Settings => (TransparentTimerSettings)Instance._Settings;
 
-    private static bool _isRenderingTimer;
-    private static bool _playerOverlapsTimer;
-    private ILHook _mtexDrawHook;
+    private static VirtualRenderTarget _timerTarget;
+    private static bool _renderingToBuffer;
+    private static bool _bufferReady;
+    private static bool _hideTimer;
+    private static bool _blittedThisFrame;
 
     public TransparentTimerModule() { Instance = this; }
 
     public override void Load() {
-        // Timer's own methods — no guard needed; all Colors belong to the timer.
-        IL.Celeste.SpeedrunTimerDisplay.Render += ModColors(ApplyOpacity);
-        IL.Celeste.SpeedrunTimerDisplay.DrawTime += ModColors(ApplyOpacity);
-
-        // Chapter-mode: bg.Draw(Vector2) → internally calls get_White().
-        // Hook it with a guarded opacity so only timer rendering is affected.
-        var mtexDraw1 = typeof(MTexture).GetMethod("Draw", [typeof(Vector2)]);
-        if (mtexDraw1 != null)
-            _mtexDrawHook = new ILHook(mtexDraw1, ModColors(GuardedOpacity));
-
+        On.Celeste.Level.BeforeRender += OnLevelBeforeRender;
         On.Celeste.SpeedrunTimerDisplay.Render += OnRender;
     }
 
     public override void Unload() {
-        IL.Celeste.SpeedrunTimerDisplay.Render -= ModColors(ApplyOpacity);
-        IL.Celeste.SpeedrunTimerDisplay.DrawTime -= ModColors(ApplyOpacity);
-        _mtexDrawHook?.Dispose();
+        On.Celeste.Level.BeforeRender -= OnLevelBeforeRender;
         On.Celeste.SpeedrunTimerDisplay.Render -= OnRender;
+        _timerTarget?.Dispose();
+        _timerTarget = null;
+        _renderingToBuffer = false;
+        _bufferReady = false;
+        _hideTimer = false;
+        _blittedThisFrame = false;
     }
 
     public override void CreateModMenuSection(TextMenu menu, bool inGame, FMOD.Studio.EventInstance snapshot) {
@@ -50,75 +44,103 @@ public class TransparentTimerModule : EverestModule {
         }));
     }
 
-    // ── IL hook factory ────────────────────────────────────────────────
+    private static void OnLevelBeforeRender(On.Celeste.Level.orig_BeforeRender orig, Level self) {
+        _bufferReady = false;
+        _hideTimer = false;
+        _blittedThisFrame = false;
 
-    private static ILContext.Manipulator ModColors(Func<Color, Color> opacity) => il => {
-        var cursor = new ILCursor(il);
-        var positions = new List<int>();
-        while (cursor.TryGotoNext(MoveType.After, IsColorProducer))
-            positions.Add(cursor.Index);
-        for (int i = positions.Count - 1; i >= 0; i--) {
-            cursor.Index = positions[i];
-            cursor.EmitDelegate(opacity);
+        if (Settings.Enabled
+            && Settings.Opacity < 10
+            && global::Celeste.Settings.Instance.SpeedrunClock != SpeedrunType.Off) {
+            RenderTimersToBuffer(self);
         }
-    };
 
-    private static bool IsColorProducer(Instruction instr) {
-        if ((instr.OpCode == OpCodes.Call || instr.OpCode == OpCodes.Callvirt)
-            && instr.Operand is MethodReference m
-            && m.DeclaringType.FullName == "Microsoft.Xna.Framework.Color"
-            && m.ReturnType.FullName == "Microsoft.Xna.Framework.Color"
-            && m.Name != "op_Multiply")
-            return true;
-        if (instr.OpCode == OpCodes.Newobj
-            && instr.Operand is MethodReference ctor
-            && ctor.DeclaringType.FullName == "Microsoft.Xna.Framework.Color")
-            return true;
-        if ((instr.OpCode == OpCodes.Call || instr.OpCode == OpCodes.Callvirt)
-            && instr.Operand is MethodReference hex
-            && hex.DeclaringType.FullName == "Monocle.Calc"
-            && hex.Name == "HexToColor")
-            return true;
-        if ((instr.OpCode == OpCodes.Ldsfld || instr.OpCode == OpCodes.Ldfld)
-            && instr.Operand is FieldReference f
-            && f.FieldType.FullName == "Microsoft.Xna.Framework.Color")
-            return true;
-        if (instr.OpCode == OpCodes.Ldobj
-            && instr.Operand is TypeReference t
-            && t.FullName == "Microsoft.Xna.Framework.Color")
-            return true;
-        return false;
+        orig(self);
     }
 
-    // ── Opacity functions ──────────────────────────────────────────────
+    private static void RenderTimersToBuffer(Level level) {
+        List<Entity> hudEntities = level[Tags.HUD];
+        bool anyToBuffer = false;
 
-    private static Color ApplyOpacity(Color c) {
-        if (!ShouldApplyOpacity()) return c;
-        return c * (Settings.Opacity / 10f);
+        for (int i = 0; i < hudEntities.Count; i++) {
+            if (hudEntities[i] is SpeedrunTimerDisplay timer
+                && timer.Visible
+                && timer.DrawLerp > 0f
+                && ShouldApplyOpacity(timer)) {
+                anyToBuffer = true;
+                break;
+            }
+        }
+
+        if (!anyToBuffer)
+            return;
+
+        if (Settings.Opacity <= 0) {
+            _hideTimer = true;
+            return;
+        }
+
+        if (_timerTarget == null || _timerTarget.IsDisposed)
+            _timerTarget = VirtualContent.CreateRenderTarget("transparent-timer", 1920, 1080);
+
+        GraphicsDevice gd = Engine.Graphics.GraphicsDevice;
+        gd.SetRenderTarget(_timerTarget);
+        gd.Clear(Color.Transparent);
+
+        Draw.SpriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.LinearClamp,
+            DepthStencilState.Default,
+            RasterizerState.CullNone,
+            null,
+            Matrix.Identity
+        );
+
+        _renderingToBuffer = true;
+        try {
+            for (int i = 0; i < hudEntities.Count; i++) {
+                if (hudEntities[i] is SpeedrunTimerDisplay timer
+                    && timer.Visible
+                    && timer.DrawLerp > 0f
+                    && ShouldApplyOpacity(timer)) {
+                    timer.Render();
+                }
+            }
+        } finally {
+            _renderingToBuffer = false;
+            Draw.SpriteBatch.End();
+            gd.SetRenderTarget(null);
+            gd.Viewport = Engine.Viewport;
+        }
+
+        _bufferReady = true;
     }
-
-    private static Color GuardedOpacity(Color c) {
-        if (!_isRenderingTimer || !ShouldApplyOpacity()) return c;
-        return c * (Settings.Opacity / 10f);
-    }
-
-    private static bool ShouldApplyOpacity() {
-        return Settings.Enabled && (!Settings.OnlyWhenOverlapping || _playerOverlapsTimer);
-    }
-
-    // ── On hook ────────────────────────────────────────────────────────
 
     private static void OnRender(On.Celeste.SpeedrunTimerDisplay.orig_Render orig, SpeedrunTimerDisplay self) {
-        if (!Settings.Enabled) { orig(self); return; }
-
-        _playerOverlapsTimer = !Settings.OnlyWhenOverlapping || PlayerOverlapsTimer(self);
-        _isRenderingTimer = true;
-        try {
+        if (_renderingToBuffer) {
             orig(self);
-        } finally {
-            _isRenderingTimer = false;
-            _playerOverlapsTimer = false;
+            return;
         }
+
+        if (Settings.Enabled && Settings.Opacity < 10 && ShouldApplyOpacity(self)) {
+            if (_hideTimer)
+                return;
+
+            if (_bufferReady) {
+                if (!_blittedThisFrame) {
+                    _blittedThisFrame = true;
+                    Draw.SpriteBatch.Draw((RenderTarget2D)_timerTarget, Vector2.Zero, Color.White * (Settings.Opacity / 10f));
+                }
+                return;
+            }
+        }
+
+        orig(self);
+    }
+
+    private static bool ShouldApplyOpacity(SpeedrunTimerDisplay timer) {
+        return !Settings.OnlyWhenOverlapping || PlayerOverlapsTimer(timer);
     }
 
     private static bool PlayerOverlapsTimer(SpeedrunTimerDisplay timer) {
